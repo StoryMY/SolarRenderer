@@ -56,11 +56,17 @@ def parse() -> argparse.Namespace:
     p.add_argument("--fewstep", required=True, help="solarrenderer_4step_lora.safetensors")
     p.add_argument("--structure", required=True, help="the structure video, frame-aligned with the target")
     p.add_argument("--first", default="", help="the first frame (optional)")
+    p.add_argument("--ref", nargs="*", default=[],
+                   help="optional free reference images (frames=None, referenced as <Picture 1>, <Picture 2>, ...)")
+    p.add_argument("--ref-short-edge", type=int, default=0,
+                   help="override reference_image_short_edge for --ref images (multiple of 32, e.g. 1024; default 2048)")
     p.add_argument("--prompt", required=True, help="a text file holding the six-part prompt (skills/solarrenderer-caption)")
     p.add_argument("--out", required=True, help="the output .mp4")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--forwards", type=int, default=4, help="model evaluations; the four-step LoRA was trained for 4")
     p.add_argument("--causal", action="store_true", help="the causal LoRA pair: stream block by block")
+    p.add_argument("--frames", type=int, default=0,
+                   help="exact frame count of form 17n + 5 >= 22 (e.g. 73, 107, 124, 158); mutually exclusive with --seconds")
     p.add_argument("--seconds", type=float, default=0.0,
                    help="the length (default 6.6 s), up to what the structure video holds")
     p.add_argument("--device", default="cuda:0")
@@ -69,17 +75,50 @@ def parse() -> argparse.Namespace:
 
 # ---------------------------------------------------------------------------------------------- encoding
 
-def load_encoder(h3: str, device: str):
+def validate_frames(frames: int) -> int:
+    if frames < 22 or (frames - 5) % 17 != 0:
+        raise ValueError(
+            f"--frames must have the form 17n + 5 >= 22 (e.g. 22, 39, 56, 73, 90, 107, 124, 141, 158), got {frames}"
+        )
+    return frames
+
+
+def validate_ref_short_edge(short_edge: int) -> int:
+    if short_edge <= 0 or short_edge % 32 != 0:
+        raise ValueError(f"--ref-short-edge must be a positive multiple of 32 (e.g. 1024, 2048), got {short_edge}")
+    return short_edge
+
+
+def load_encoder(h3: str, device: str, *, ref_short_edge: int = 0, allow_short: bool = False):
     """The released ref2va front end (text encoder, processor, reference VAE encoder), as training encoded with it."""
 
     os.environ["H3_REF_ROOT"] = str(Path(h3).resolve())
+    if allow_short:
+        from diffusers.modular_pipelines.minimax_h3.modular_pipeline import MiniMaxH3ModularPipeline
+
+        MiniMaxH3ModularPipeline.min_duration = property(lambda self: 0.0)
     import omni_preencode as pre
 
     pre.ROOT = os.environ["H3_REF_ROOT"]
-    return pre, pre.build_pipelines(device)
+    pipes = pre.build_pipelines(device)
+    if ref_short_edge > 0:
+        validate_ref_short_edge(ref_short_edge)
+        for pipe in pipes:
+            if hasattr(pipe, "register_to_config"):
+                pipe.register_to_config(reference_image_short_edge=ref_short_edge)
+            if hasattr(pipe, "_internal_dict"):
+                dict.__setitem__(pipe._internal_dict, "reference_image_short_edge", ref_short_edge)
+    return pre, pipes
 
 
-def sample_of(name: str, prompt: str, structure: str | None, first: str | None, target: str | None = None) -> dict:
+def sample_of(
+    name: str,
+    prompt: str,
+    structure: str | None,
+    first: str | None,
+    target: str | None = None,
+    refs: list[str] | None = None,
+) -> dict:
     """A clip's inputs as a training sample. The target only sets the canvas and the length - sampling never reads its
     latents - so it is the structure video itself, or a given clip when there is no structure video."""
 
@@ -88,6 +127,8 @@ def sample_of(name: str, prompt: str, structure: str | None, first: str | None, 
         observations.append({"media": structure, "frames": "all"})
     if first:
         observations.append({"media": first, "frames": [0]})
+    for ref in (refs or ()):
+        observations.append({"media": ref, "frames": None})
     return {"id": name, "target": target or structure, "text": prompt, "observations": observations}
 
 
@@ -106,6 +147,21 @@ def clip_frames(seconds: float, held: int) -> tuple[int, int]:
     keep = min(round(seconds * FPS), held) if seconds else FRAMES
     encoded = max(min(17 * -(-(keep - 5) // 17) + 5, 17 * ((held - 5) // 17) + 5), FRAMES)
     return encoded, min(keep, encoded)
+
+
+def resolve_clip_frames(frames_arg: int, seconds_arg: float, held: int) -> tuple[int, int]:
+    """Resolve ``(frames to encode, frames to keep)`` supporting exact ``--frames`` (17n + 5) or ``--seconds``."""
+
+    if frames_arg and seconds_arg:
+        raise ValueError("--frames and --seconds cannot be used together")
+    if frames_arg:
+        validate_frames(frames_arg)
+        if held > 0 and frames_arg > held:
+            raise ValueError(
+                f"--frames {frames_arg} exceeds structure video length ({held} frames at {FPS} fps)"
+            )
+        return frames_arg, frames_arg
+    return clip_frames(seconds_arg, held)
 
 
 def free_cuda() -> None:
@@ -223,19 +279,36 @@ def render_member(renderer, member: str, out: str, seed: int = 0, forwards: int 
 
 def main() -> None:
     args = parse()
+    if args.frames and args.seconds:
+        raise ValueError("--frames and --seconds cannot be used together")
+    if args.frames:
+        validate_frames(args.frames)
+    if args.ref_short_edge:
+        validate_ref_short_edge(args.ref_short_edge)
     with tempfile.TemporaryDirectory() as work:
         began = time.perf_counter()
         if args.seconds:
             # H3's pipeline holds a clip to 15 s; a longer structure video is encoded whole
             os.environ["OMNI_MAX_SECONDS"] = str(max(args.seconds + 1, 15))
-        encoder = load_encoder(args.h3, args.device)
+        elif args.frames > 362:
+            os.environ["OMNI_MAX_SECONDS"] = str(max(args.frames / FPS + 1, 15))
+        encoder = load_encoder(
+            args.h3,
+            args.device,
+            ref_short_edge=args.ref_short_edge,
+            allow_short=bool(args.frames and args.frames < 124),
+        )
         pre, _pipes = encoder
         held = int(pre.frame_count(args.structure) * FPS / pre.frame_rate(args.structure))
-        frames, keep = clip_frames(args.seconds, held)
+        frames, keep = resolve_clip_frames(args.frames, args.seconds, held)
         member = f"{work}/member.safetensors"
         prompt = Path(args.prompt).read_text()
-        encode_sample(encoder, sample_of(Path(args.out).stem, prompt, args.structure, args.first or None), member,
-                      frames)
+        encode_sample(
+            encoder,
+            sample_of(Path(args.out).stem, prompt, args.structure, args.first or None, refs=args.ref),
+            member,
+            frames,
+        )
         del encoder, pre, _pipes
         free_cuda()
         print(f"encoded {frames} frames in {time.perf_counter() - began:.0f} s", flush=True)

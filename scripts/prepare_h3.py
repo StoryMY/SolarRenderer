@@ -42,13 +42,56 @@ def ref2va_layout(directory: Path) -> Path:
     return root
 
 
+def link_existing(source: Path, directory: Path) -> None:
+    """Create a private local layout, leaving shared model files and indexes untouched."""
+    source = source.resolve()
+    if (source / "Ref2VA" / "modular_model_index.json").is_file():
+        source = source / "Ref2VA"
+    spec = json.loads((source / "modular_model_index.json").read_text())
+    if directory.exists():
+        raise FileExistsError(f"Destination already exists: {directory}; choose a new --dir")
+    components = {}
+    for value in spec.values():
+        if isinstance(value, list) and len(value) == 3 and isinstance(value[2], dict):
+            config = value[2]
+            name = config.get("subfolder")
+            if not name or Path(name).name != name:
+                raise ValueError(f"Unsupported component subfolder: {name!r}")
+            # A task-specific Ref2VA export may retain an unused transformer index.
+            # Both transformer names must select its complete reference weights.
+            target = source / ("transformer_ref" if name == "transformer" else name)
+            if not target.is_dir():
+                raise FileNotFoundError(target)
+            components[name] = target
+            config["pretrained_model_name_or_path"] = str(directory)
+    for name in ("transformer_ref", "vae", "audio_vae", "text_encoder", "processor", "tokenizer", "scheduler"):
+        if name not in components:
+            raise ValueError(f"Missing required component: {name}")
+    # Check shard references before creating the destination; no GPU or downloads needed.
+    for target in components.values():
+        for index in target.glob("*.index.json"):
+            for shard in set(json.loads(index.read_text()).get("weight_map", {}).values()):
+                if not (target / shard).is_file():
+                    raise FileNotFoundError(target / shard)
+    directory.mkdir(parents=True)
+    for name, target in components.items():
+        (directory / name).symlink_to(target, target_is_directory=True)
+    (directory / "modular_model_index.json").write_text(json.dumps(spec, indent=2) + "\n")
+    for name in ("model_index.json", "LICENSE"):
+        if (source / name).is_file():
+            (directory / name).symlink_to(source / name)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", required=True, type=Path)
     parser.add_argument("--skip-download", action="store_true", help="only rewrite the index of an existing copy")
+    parser.add_argument("--source", type=Path, help="reuse a local H3 root or Ref2VA directory via links; never downloads or modifies source")
     args = parser.parse_args()
     directory = args.dir.resolve()
-    if not args.skip_download:
+    if args.source:
+        link_existing(args.source, directory)
+    elif not args.skip_download:
         from huggingface_hub import snapshot_download
 
         snapshot_download(REPO, local_dir=str(directory), allow_patterns=NEEDED)

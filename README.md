@@ -82,6 +82,7 @@ Add `--causal` with the two causal LoRAs to stream the clip block by block
 - ✍️ **Prompts and first frames**: give [`skills/solarrenderer-caption`](skills/solarrenderer-caption) to your coding
   agent ([guide](docs/prompts.md)).
 - 🎬 **Inference details**: inputs, sizes and timing ([guide](docs/inference.md)).
+- 🧩 **量化推理与 24GB 显卡指南（中文）**：`--quant` 单参数切换、预设对比、CUDA/架构选型与显存/内存参考（[说明文档](docs/quantization_zh.md)）。
 - 🏋️ **Training** on one 8-GPU node ([guide](docs/training.md)).
 - 📊 **Benchmark scoring** ([guide](eval/README.md)).
 

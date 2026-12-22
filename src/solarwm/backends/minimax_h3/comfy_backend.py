@@ -320,6 +320,7 @@ def bootstrap_comfyui(
         if aimdo_ok:
             comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
             comfy.memory_management.aimdo_enabled = True
+            _install_aimdo_teardown_guard()
             print(
                 f"DynamicVRAM (comfy-aimdo) enabled (headroom={vram_headroom_gb:.1f} GB)",
                 flush=True,
@@ -328,6 +329,36 @@ def bootstrap_comfyui(
     _install_eager_int8_linear_chunking()
 
     _BOOTSTRAPPED_COMFY = comfyui_dir
+
+
+def _install_aimdo_teardown_guard() -> None:
+    """Guard comfy-aimdo ``__del__`` hooks against interpreter-shutdown global teardown.
+
+    During Python shutdown, ``comfy_aimdo.model_mmap.lib`` (and ``vram_buffer.lib``) can be
+    cleared to ``None`` before cached instances are finalized, causing harmless stderr
+    ``AttributeError: 'NoneType' object has no attribute 'model_mmap_deallocate'`` noise.
+    """
+
+    for mod_name, cls_name in (
+        ("comfy_aimdo.model_mmap", "ModelMMAP"),
+        ("comfy_aimdo.vram_buffer", "VRAMBuffer"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+            orig_del = getattr(cls, "__del__", None)
+        except Exception:  # noqa: BLE001
+            continue
+        if cls is None or orig_del is None or getattr(orig_del, "_solar_teardown_guarded", False):
+            continue
+
+        def _guarded_del(self: Any, _orig: Any = orig_del, _mod: Any = mod) -> None:
+            if _mod.__dict__.get("lib") is None:
+                return
+            _orig(self)
+
+        _guarded_del._solar_teardown_guarded = True  # type: ignore[attr-defined]
+        cls.__del__ = _guarded_del  # type: ignore[method-assign]
 
 
 def _install_eager_int8_linear_chunking(chunk_rows: int = 16384) -> None:

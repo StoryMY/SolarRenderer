@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from solarwm.backends.minimax_h3.comfy_backend import (  # noqa: E402
     QUANT_CHOICES,
     QUANT_PRESETS,
+    _install_aimdo_teardown_guard,
     resolve_comfy_models,
     resolve_comfyui_dir,
 )
@@ -88,3 +90,66 @@ def test_render_cli_defaults_to_quant_none(monkeypatch: pytest.MonkeyPatch) -> N
     assert args.quant == "none"
     assert args.reserve_vram == 0.0
     assert args.causal_cache == "auto"
+
+
+def test_aimdo_teardown_guard_silences_shutdown_none_lib(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, object]] = []
+
+    class FakeLib:
+        def model_mmap_deallocate(self, state: object) -> None:
+            calls.append(("mmap", state))
+
+        def vrambuf_destroy(self, ptr: object) -> bool:
+            calls.append(("vram", ptr))
+            return True
+
+    pkg = types.ModuleType("comfy_aimdo")
+    mmap_mod = types.ModuleType("comfy_aimdo.model_mmap")
+    vram_mod = types.ModuleType("comfy_aimdo.vram_buffer")
+    mmap_mod.lib = FakeLib()
+    vram_mod.lib = FakeLib()
+
+    class ModelMMAP:
+        def __init__(self, state: object) -> None:
+            self.state = state
+
+        def __del__(self) -> None:
+            if self.state:
+                mmap_mod.lib.model_mmap_deallocate(self.state)
+
+    class VRAMBuffer:
+        def __init__(self, ptr: object) -> None:
+            self._ptr = ptr
+
+        def __del__(self) -> None:
+            if self._ptr:
+                vram_mod.lib.vrambuf_destroy(self._ptr)
+                self._ptr = None
+
+    mmap_mod.ModelMMAP = ModelMMAP
+    vram_mod.VRAMBuffer = VRAMBuffer
+    pkg.model_mmap = mmap_mod
+    pkg.vram_buffer = vram_mod
+
+    monkeypatch.setitem(sys.modules, "comfy_aimdo", pkg)
+    monkeypatch.setitem(sys.modules, "comfy_aimdo.model_mmap", mmap_mod)
+    monkeypatch.setitem(sys.modules, "comfy_aimdo.vram_buffer", vram_mod)
+
+    _install_aimdo_teardown_guard()
+    _install_aimdo_teardown_guard()  # idempotent
+
+    # Normal runtime: lib is alive -> original __del__ runs.
+    m1 = ModelMMAP("s1")
+    v1 = VRAMBuffer("p1")
+    m1.__del__()
+    v1.__del__()
+    assert calls == [("mmap", "s1"), ("vram", "p1")]
+
+    # Interpreter shutdown: module globals cleared to None -> __del__ exits cleanly.
+    mmap_mod.lib = None
+    vram_mod.lib = None
+    m2 = ModelMMAP("s2")
+    v2 = VRAMBuffer("p2")
+    m2.__del__()
+    v2.__del__()
+    assert calls == [("mmap", "s1"), ("vram", "p1")]

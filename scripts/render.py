@@ -51,7 +51,21 @@ SILENCE = HERE.parent / "assets" / "h3_silence_153_158_170.safetensors"
 
 def parse() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--h3", required=True, help="local MiniMaxAI/MiniMax-H3 (scripts/prepare_h3.py)")
+    p.add_argument("--h3", default="", help="local MiniMaxAI/MiniMax-H3 dir (required for --quant none; holds comfy/ for quantized presets)")
+    p.add_argument("--quant", default="none",
+                   choices=("none", "int8", "int8_nvfp4", "w6a8", "fp8", "int4_mixed", "bf16"),
+                   help="model precision backend: 'none' = full BF16 Diffusers (default); others run headless ComfyUI quantized weights")
+    p.add_argument("--comfyui-dir", default="",
+                   help="path to local ComfyUI (>= v0.30.0) checkout for --quant != none (or set COMFYUI_DIR)")
+    p.add_argument("--quant-unet", default="", help="override quantized Ref2VA diffusion model path (.safetensors)")
+    p.add_argument("--quant-clip", default="", help="override quantized Qwen3-VL text encoder path (.safetensors)")
+    p.add_argument("--quant-vae", default="", help="override video VAE path (.safetensors)")
+    p.add_argument("--reserve-vram", type=float, default=0.0,
+                   help="optional GB of VRAM to reserve in ComfyUI mode (passed directly to ComfyUI --reserve-vram)")
+    p.add_argument("--max-vram-gb", type=float, default=0.0,
+                   help="optional hard VRAM cap in GB for ComfyUI mode (e.g. 24 to cap usage on a larger GPU)")
+    p.add_argument("--causal-cache", default="auto", choices=("auto", "gpu", "cpu"),
+                   help="where the causal KV cache lives in quantized --causal mode (default: auto)")
     p.add_argument("--control", required=True, help="solarrenderer_control_lora.safetensors")
     p.add_argument("--fewstep", required=True, help="solarrenderer_4step_lora.safetensors")
     p.add_argument("--structure", required=True, help="the structure video, frame-aligned with the target")
@@ -285,6 +299,37 @@ def main() -> None:
         validate_frames(args.frames)
     if args.ref_short_edge:
         validate_ref_short_edge(args.ref_short_edge)
+    if args.quant != "none":
+        from solarwm.backends.minimax_h3.comfy_backend import render_comfy
+
+        render_comfy(
+            quant=args.quant,
+            h3=args.h3 or None,
+            control=args.control,
+            fewstep=args.fewstep,
+            structure=args.structure,
+            first=args.first or None,
+            refs=args.ref,
+            ref_short_edge=args.ref_short_edge,
+            prompt_text=Path(args.prompt).read_text(encoding="utf-8"),
+            out=args.out,
+            seed=args.seed,
+            forwards=args.forwards,
+            causal=args.causal,
+            frames=args.frames,
+            seconds=args.seconds,
+            device=args.device,
+            comfyui_dir=args.comfyui_dir or None,
+            unet_override=args.quant_unet or None,
+            clip_override=args.quant_clip or None,
+            vae_override=args.quant_vae or None,
+            reserve_vram_gb=args.reserve_vram or None,
+            max_vram_gb=args.max_vram_gb or None,
+            causal_cache=args.causal_cache,
+        )
+        return
+    if not args.h3:
+        raise ValueError("--h3 is required when --quant none")
     with tempfile.TemporaryDirectory() as work:
         began = time.perf_counter()
         if args.seconds:

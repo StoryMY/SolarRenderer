@@ -12,7 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "src"))
 
 REPO = "MiniMaxAI/MiniMax-H3"
 NEEDED = ["transformer_ref/*", "text_encoder/*", "tokenizer/*", "processor/*", "vae/*", "audio_vae/*", "scheduler/*",
@@ -82,13 +86,81 @@ def link_existing(source: Path, directory: Path) -> None:
             (directory / name).symlink_to(source / name)
 
 
+def _find_in_source(source: Path, subdir: str, filename: str) -> Path:
+    for candidate in (
+        source / subdir / filename,
+        source / "models" / subdir / filename,
+        source / "comfy" / subdir / filename,
+        source / filename,
+    ):
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError(f"Could not find {filename!r} under {source} (checked {subdir}/, models/{subdir}/, root)")
+
+
+def prepare_comfy_quant(
+    directory: Path,
+    quant: str,
+    *,
+    source: Path | None = None,
+    skip_download: bool = False,
+) -> None:
+    """Download or symlink ComfyUI single-file quantized weights into ``<dir>/comfy/``."""
+
+    from solarwm.backends.minimax_h3.comfy_backend import QUANT_PRESETS
+
+    preset = QUANT_PRESETS[quant]
+    comfy_root = directory / "comfy"
+    items = (
+        ("diffusion_models", preset.unet_repo, preset.unet_remote, preset.unet_file),
+        ("text_encoders", preset.clip_repo, preset.clip_remote, preset.clip_file),
+        ("vae", preset.vae_repo, preset.vae_remote, preset.vae_file),
+    )
+
+    for subdir, repo_id, remote_path, filename in items:
+        dest_dir = comfy_root / subdir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / filename
+        if dest.exists() or dest.is_symlink():
+            print(f"[skip] already present: {dest}", flush=True)
+            continue
+        if source is not None:
+            src_file = _find_in_source(source.resolve(), subdir, filename)
+            dest.symlink_to(src_file)
+            print(f"[link] {dest} -> {src_file}", flush=True)
+        elif not skip_download:
+            from huggingface_hub import hf_hub_download
+
+            print(f"[download] {repo_id}/{remote_path} -> {dest}", flush=True)
+            cached = Path(hf_hub_download(repo_id=repo_id, filename=remote_path)).resolve()
+            dest.symlink_to(cached)
+            print(f"[link] {dest} -> {cached}", flush=True)
+        else:
+            raise FileNotFoundError(f"Missing {dest} (--skip-download set)")
+
+    print(f"Quantized MiniMax-H3 ({quant}) ready at {comfy_root}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", required=True, type=Path)
-    parser.add_argument("--skip-download", action="store_true", help="only rewrite the index of an existing copy")
-    parser.add_argument("--source", type=Path, help="reuse a local H3 root or Ref2VA directory via links; never downloads or modifies source")
+    parser.add_argument(
+        "--quant",
+        default="none",
+        choices=("none", "int8", "int8_nvfp4", "w6a8", "fp8", "int4_mixed", "bf16"),
+        help="prepare ComfyUI quantized single-file weights under <dir>/comfy/ (default: none = full Diffusers BF16)",
+    )
+    parser.add_argument("--skip-download", action="store_true", help="only rewrite the index / verify an existing copy")
+    parser.add_argument(
+        "--source",
+        type=Path,
+        help="reuse a local H3 root/Ref2VA dir (or local ComfyUI models dir when --quant != none) via links",
+    )
     args = parser.parse_args()
     directory = args.dir.resolve()
+    if args.quant != "none":
+        prepare_comfy_quant(directory, args.quant, source=args.source, skip_download=args.skip_download)
+        return
     if args.source:
         link_existing(args.source, directory)
     elif not args.skip_download:

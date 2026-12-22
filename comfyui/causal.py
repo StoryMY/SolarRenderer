@@ -83,8 +83,9 @@ class _Cache:
 class CausalRun:
     """One clip on a loaded MiniMax-H3 (``dm``): its document's rows, the cache, and the chunk loop."""
 
-    def __init__(self, dm, device, dtype, context, extra, latent_shapes, seed, cache_device):
+    def __init__(self, dm, device, dtype, context, extra, latent_shapes, seed, cache_device, steps: int = STEPS):
         self.dm, self.device, self.dtype = dm, device, dtype
+        self.steps = int(steps)
         self.attend = _attention_kernel()
         self.generator = torch.Generator(device=device).manual_seed(int(seed))
         (_, _, frames, height, width), audio_t = latent_shapes[0], latent_shapes[1][-1]
@@ -94,22 +95,24 @@ class CausalRun:
         self.per_frame = (height // 2) * (width // 2)
 
         keyframes = extra.get("minimax_keyframes") or []
+        refs = extra.get("minimax_refs") or []
         if not keyframes or keyframes[0]["latent"].shape[2] != frames:
             raise ValueError("SolarRenderer Causal Sampler takes the conditioning of SolarRenderer Structure to Video")
         context = context.to(device, dtype)
-        layout = PackedLayout(context.shape[1], frames, height, width, audio_t, keyframes=keyframes)
+        layout = PackedLayout(context.shape[1], frames, height, width, audio_t, keyframes=keyframes, refs=refs)
         self.positions = layout.position_ids
         segments = layout.segments
         self.text = segments[0][:2]
         conds = [s[:2] for s in segments if s[2] == "cond"]
         self.structure_start = conds[0][0]
         self.first = conds[1] if len(conds) > 1 else None
+        self.ref_segments = [s[:2] for s in segments if s[2] == "ref_img"]
         self.audio = next(s[:2] for s in segments if s[2] == "audio")
         self.video_start = next(s[0] for s in segments if s[2] == "video")
 
-        # the condition rows (structure, then the first frame), as ComfyUI noises them to 0.999 for every render
-        self.cond_rows = dm._cond_video_rows({"cond_video_latents": [k["latent"] for k in keyframes],
-                                              "seed": int(seed)}, device)
+        # the condition rows (structure, optional first frame, then any free ref images), noised to 0.999
+        cond_latents = [k["latent"] for k in keyframes] + [r["latent"] for r in refs if "latent" in r]
+        self.cond_rows = dm._cond_video_rows({"cond_video_latents": cond_latents, "seed": int(seed)}, device)
         self.text_embed = dm.preprocess_text_embeds(context)[0]
         tags = extra.get("minimax_token_tags")
         self.text_tags = tags.view(-1).tolist() if tags is not None else [1] * context.shape[1]
@@ -197,11 +200,17 @@ class CausalRun:
     # ------------------------------------------------------------------------------------------------ the clip
 
     def prefill(self):
-        """The prompt and the first frame, then the soundtrack, into the cache."""
+        """The prompt, the first frame and any free reference images, then the soundtrack, into the cache."""
         static = [(self.text_embed, self.text, STATIC_TIME, self.text_tags)]
+        row_offset = self.frames * self.per_frame
         if self.first is not None:
-            n = self.frames * self.per_frame
-            static.append((self._video_embed(self.cond_rows[n:n + self.per_frame]), self.first, CLEAN_LEVEL, TAG_VIDEO))
+            static.append((self._video_embed(self.cond_rows[row_offset:row_offset + self.per_frame]),
+                           self.first, CLEAN_LEVEL, TAG_VIDEO))
+            row_offset += self.per_frame
+        for seg in self.ref_segments:
+            n = seg[1] - seg[0]
+            static.append((self._video_embed(self.cond_rows[row_offset:row_offset + n]), seg, CLEAN_LEVEL, TAG_VIDEO))
+            row_offset += n
         self._forward(static, (), ("static", 0))
         self._forward([(self.audio_embed, self.audio, CLEAN_LEVEL, TAG_AUDIO)], [("static", 0)], ("audio", 0))
 
@@ -218,16 +227,16 @@ class CausalRun:
 
         shape = (1, 24, f1 - f0, self.height, self.width)
         draw = lambda: torch.randn(shape, generator=self.generator, device=self.device, dtype=torch.float32)  # noqa: E731
-        sigmas = shifted_sigmas(STEPS)
+        sigmas = shifted_sigmas(self.steps)
         current = draw()
-        for i in range(STEPS):
+        for i in range(self.steps):
             sigma, sigma_next = float(sigmas[i]), float(sigmas[i + 1])
             embed = self._video_embed(patchify_video(current, self.dm.patch_size))
             velocity = self._forward([(embed, target, 1.0 - sigma, TAG_VIDEO)], history, None, sigma=sigma)
             velocity = unpatchify_video(velocity, f1 - f0, self.height // 2, self.width // 2, 24,
                                         self.dm.patch_size).float()
             estimate = current + sigma * velocity
-            current = estimate if i == STEPS - 1 else (1.0 - sigma_next) * estimate + sigma_next * draw()
+            current = estimate if i == self.steps - 1 else (1.0 - sigma_next) * estimate + sigma_next * draw()
         written = CLEAN_LEVEL * current + (1.0 - CLEAN_LEVEL) * draw()
         self._forward([(self._video_embed(patchify_video(written, self.dm.patch_size)), target, CLEAN_LEVEL,
                         TAG_VIDEO)], history, ("clean", c))
@@ -258,7 +267,7 @@ class SolarRendererCausalSampler:
                    "window. Split the result with Separate AV Latent and decode the video with VAE Decode.")
 
     @torch.no_grad()
-    def sample(self, model, positive, latent, seed, cache):
+    def sample(self, model, positive, latent, seed, cache, steps: int = STEPS):
         streams = latent["samples"]
         shapes = [t.shape for t in streams.tensors] if getattr(streams, "is_nested", False) else None
         if shapes is None or len(shapes) < 2:
@@ -272,7 +281,8 @@ class SolarRendererCausalSampler:
         rows = (height // 2) * (width // 2)
         need = rows * CHUNK * (2 * WINDOW) * 2 * dm.blocks[0].attn.heads * dm.blocks[0].attn.head_dim * 2 * len(dm.blocks)
         on_gpu = cache == "gpu" or (cache == "auto" and mm.get_free_memory(device) > need * 1.3)
-        run = CausalRun(dm, device, dtype, context, extra, shapes, seed, device if on_gpu else torch.device("cpu"))
+        run = CausalRun(dm, device, dtype, context, extra, shapes, seed, device if on_gpu else torch.device("cpu"),
+                        steps=steps)
         chunks = [(f, min(f + CHUNK, frames)) for f in range(0, frames, CHUNK)]
         logging.info(f"SolarRenderer: {len(chunks)} chunks, cache on {'the GPU' if on_gpu else 'system memory'} "
                      f"(up to {need / 2**30:.0f} GB)")
